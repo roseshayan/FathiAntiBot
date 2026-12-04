@@ -28,6 +28,9 @@ async def test_group_settings_and_names_through_telegram(tmp_path: Path) -> None
     )
     config.ensure_directories()
     store = IncidentStore(config.db_path, config.jsonl_log_path, config.scammer_photos_dir)
+    store.set_group_override(GROUP["id"], "match_mode", "and")
+    store.set_group_override(GROUP["id"], "announce_in_group", False)
+    store.set_group_override(GROUP["id"], "remove_action", "kick")
     service = AntiImpersonationService(config, store)
     bot = MagicMock(spec=ExtBot)
     bot.id = 123
@@ -73,8 +76,6 @@ async def test_group_settings_and_names_through_telegram(tmp_path: Path) -> None
         assert not service.group_settings(GROUP["id"]).enabled
 
         assert "دسترسی بن کاربر: دارد" in await command("/group -10022 on")
-        await command("/group set match_mode name", GROUP)
-        await command("/group set announce_in_group off", GROUP)
         await command("/group set delete_join_message on", GROUP)
         assert "معتبر نیست" in await command("/group set name_similarity_threshold nan", GROUP)
 
@@ -86,9 +87,10 @@ async def test_group_settings_and_names_through_telegram(tmp_path: Path) -> None
         assert "Ali Example" not in await command("/names", OTHER_GROUP)
         assert "عکس‌های مرجع: 0" in await command("/status", GROUP)
         assert "پایش: فعال" in await command("/status -10022")
-        assert "انتخاب می‌شود" in await command("/check 777", GROUP)
+        assert "تطبیق نام کافی است" in await command("/check 777", GROUP)
         bot.ban_chat_member.assert_not_awaited()
 
+        bot.send_message.reset_mock()
         # The membership update reaches the bot before Telegram's join message.
         await app.process_update(
             Update.de_json(
@@ -105,6 +107,8 @@ async def test_group_settings_and_names_through_telegram(tmp_path: Path) -> None
         )
         await dispatch(GROUP, CANDIDATE, new_chat_members=[CANDIDATE])
         bot.ban_chat_member.assert_awaited_once_with(chat_id=GROUP["id"], user_id=CANDIDATE["id"])
+        bot.send_message.assert_awaited_once()
+        bot.unban_chat_member.assert_not_awaited()
         bot.delete_message.assert_awaited_once_with(chat_id=GROUP["id"], message_id=next_id)
         await dispatch(OTHER_GROUP, CANDIDATE, new_chat_members=[CANDIDATE])
         assert bot.ban_chat_member.await_count == 1
@@ -123,7 +127,7 @@ async def test_group_settings_and_names_through_telegram(tmp_path: Path) -> None
     )
     restarted = AntiImpersonationService(config, restarted_store)
     assert restarted.group_settings(GROUP["id"]).enabled
-    assert restarted.group_settings(GROUP["id"]).match_mode == "name"
+    assert restarted.group_settings(GROUP["id"]).delete_join_message
     assert restarted.target_names_for(GROUP["id"]) == ["Shared Name", "Ali Example"]
     assert restarted.target_names_for(OTHER_GROUP["id"]) == ["Shared Name"]
     assert restarted_store.get_stats(chat_id=GROUP["id"])["total_impersonators"] == 2

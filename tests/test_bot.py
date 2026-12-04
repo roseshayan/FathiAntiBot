@@ -8,10 +8,11 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from PIL import Image, ImageDraw
-from telegram import User
+from telegram import Update, User
 from telegram.error import BadRequest
+from telegram.ext import Application, ExtBot
 
-from fathibot.bot import AntiImpersonationService
+from fathibot.bot import AntiImpersonationService, register_handlers
 from fathibot.config import BotConfig
 from fathibot.storage import IncidentStore
 
@@ -35,8 +36,10 @@ async def test_process_join_bans_announces_and_logs(tmp_path: Path) -> None:
         target_names=["علی فتحی"],
         data_dir=tmp_path / "data",
         logs_dir=tmp_path / "logs",
-        announce_in_group=True,
-        remove_action="ban",
+        group_alert_message=(
+            "⚠️ هشدار امنیتی: یک اکانت جعلی/کلاهبردار با نام و عکس پروفایل مدیر "
+            "وارد گروه شد و بلافاصله حذف گردید.\nنام: {full_name}"
+        ),
     )
     config.ensure_directories()
 
@@ -77,10 +80,14 @@ async def test_process_join_bans_announces_and_logs(tmp_path: Path) -> None:
         user=scammer,
     )
 
-    # Should ban immediately, announce in group, and send photo report to LOG_CHAT_ID
+    # Announce in the group before banning, then send the photo report to LOG_CHAT_ID.
     bot.ban_chat_member.assert_awaited_once_with(chat_id=-100555, user_id=222333)
     bot.send_message.assert_awaited_once()
     assert bot.send_message.await_args.kwargs["chat_id"] == -100555
+    assert "شناسایی شد" in bot.send_message.await_args.kwargs["text"]
+    assert [call[0] for call in bot.method_calls if call[0] in {
+        "send_message", "ban_chat_member", "send_photo"
+    }] == ["send_message", "ban_chat_member", "send_photo"]
     bot.send_photo.assert_awaited_once()
     assert bot.send_photo.await_args.kwargs["chat_id"] == 777
 
@@ -155,3 +162,93 @@ async def test_sync_falls_back_to_group_and_keeps_photos_on_error(tmp_path: Path
     assert names == ["علی فتحی"]
     assert count == 1
     assert original.exists()
+
+
+async def test_group_messages_use_either_match_and_see_new_profile_photos(tmp_path: Path) -> None:
+    config = BotConfig(
+        bot_token="123:test",
+        target_user_ids={111},
+        admin_user_ids={333},
+        target_names=["Masoud Fathi"],
+        allowed_group_ids={-100555},
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+    )
+    config.ensure_directories()
+    photo = _make_avatar((30, 80, 190))
+    (config.reference_photos_dir / "auto_111_0.jpg").write_bytes(photo)
+    store = IncidentStore(config.db_path, config.jsonl_log_path, config.scammer_photos_dir)
+    service = AntiImpersonationService(config, store)
+    bot = MagicMock(spec=ExtBot)
+    bot.id = 123
+    bot.username = "test_bot"
+    bot.defaults = None
+    bot.get_chat.return_value = SimpleNamespace(bio=None)
+    bot.get_user_profile_photos.return_value = SimpleNamespace(photos=[])
+
+    async def download(buf: bytearray) -> None:
+        buf.extend(photo)
+
+    bot.get_file.return_value = SimpleNamespace(download_as_bytearray=download)
+    app = Application.builder().bot(bot).updater(None).job_queue(None).build()
+    register_handlers(app, service)
+
+    async def message(
+        update_id: int, user_id: int, name: str, chat_id: int = -100555, **fields: object
+    ) -> None:
+        data = {
+            "update_id": update_id,
+            "message": {
+                "message_id": update_id,
+                "date": 1700000000,
+                "chat": {"id": chat_id, "type": "supergroup", "title": "Test group"},
+                "from": {"id": user_id, "first_name": name, "is_bot": False},
+                "text": "Test message",
+                **fields,
+            },
+        }
+        await app.process_update(Update.de_json(data, bot))
+
+    async with app:
+        await message(1, 200, "Masoud F")
+        bot.ban_chat_member.assert_not_awaited()
+
+        # A new profile photo must be caught on the very next message.
+        bot.get_user_profile_photos.return_value = SimpleNamespace(
+            photos=[[SimpleNamespace(file_id="copied-photo")]]
+        )
+        # /check uses the same policy without acting on the account.
+        bot.get_chat_member.return_value = SimpleNamespace(
+            user=User(id=200, first_name="Masoud F", is_bot=False)
+        )
+        await message(
+            2, 333, "Moderator", text="/check 200",
+            entities=[{"type": "bot_command", "offset": 0, "length": 6}],
+        )
+        preview = bot.send_message.await_args.kwargs["text"]
+        assert "نام: 80%" in preview and "تطبیق عکس کافی است" in preview
+        bot.ban_chat_member.assert_not_awaited()
+        bot.reset_mock()
+
+        await message(3, 200, "Masoud F")
+        await message(4, 200, "Masoud F")  # An update already queued before the ban.
+        await message(5, 111, "Masoud Fathi")  # The protected account is exempt.
+        await message(6, 202, "Masoud Fathi", chat_id=-100999)  # Monitoring is off here.
+        assert bot.get_user_profile_photos.await_count == 1
+        assert bot.ban_chat_member.await_count == 1
+        (photo_incident,) = store.get_recent_incidents()
+        assert photo_incident["source"] == "message"
+        assert photo_incident["name_score"] == 0.8
+        assert photo_incident["name_matched"] == 0
+        assert photo_incident["photo_distance"] == 0
+
+        bot.get_user_profile_photos.return_value = SimpleNamespace(photos=[])
+        await message(7, 201, "Masoud Fathi Support")
+        name_incident = store.get_recent_incidents()[0]
+        assert name_incident["name_matched"] == 1
+        assert name_incident["photo_matched"] == 0
+        assert name_incident["action_taken"] == "ban"
+
+    assert [call[0] for call in bot.method_calls if call[0] in {
+        "send_message", "ban_chat_member"
+    }] == ["send_message", "ban_chat_member", "send_message", "ban_chat_member"]

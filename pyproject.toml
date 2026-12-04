@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fathibot-anti"
 version = "1.0.0"
-description = "Telegram anti-impersonation bot that detects and removes group joiners matching protected admin name and profile photo."
+description = "Telegram bot that warns and bans on a protected name or photo match when users join or message a group."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [

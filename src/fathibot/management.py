@@ -11,7 +11,6 @@ from telegram.constants import ChatMemberStatus, ChatType
 from telegram.error import TelegramError
 from telegram.ext import Application, CommandHandler, ContextTypes, filters
 
-from fathibot.config import MATCH_MODES
 from fathibot.detector import compute_name_similarity, generate_name_variants, normalize_name
 
 if TYPE_CHECKING:
@@ -21,11 +20,8 @@ GROUP_TYPES = {ChatType.GROUP, ChatType.SUPERGROUP}
 GROUP_USAGE = (
     "در گروه آیدی لازم نیست. در پیوی آیدی گروه را از /id بردارید.\n\n"
     "/group [group_id] on|off\n"
-    "/group [group_id] set match_mode and|or|name\n"
     "/group [group_id] set name_similarity_threshold 0.85\n"
     "/group [group_id] set photo_hash_max_distance 10\n"
-    "/group [group_id] set remove_action ban|kick\n"
-    "/group [group_id] set announce_in_group on|off\n"
     "/group [group_id] set delete_join_message on|off\n"
     "/group [group_id] set group_alert_message <متن با \\n برای خط جدید>\n"
     "/group [group_id] reset <setting>\n"
@@ -40,8 +36,8 @@ NAME_USAGE = (
     "نام باید دارای حرف یا عدد باشد و حداکثر ۱۲۹ نویسه داشته باشد."
 )
 GROUP_KEYS = {
-    "match_mode", "name_similarity_threshold", "photo_hash_max_distance",
-    "remove_action", "announce_in_group", "delete_join_message", "group_alert_message",
+    "name_similarity_threshold", "photo_hash_max_distance",
+    "delete_join_message", "group_alert_message",
 }
 ALERT_FIELDS = {"user_id", "full_name", "username", "name_score", "photo_distance"}
 
@@ -59,11 +55,7 @@ def _scope(update: Update, args: list[str] | None) -> tuple[int, list[str]]:
 
 def _setting_value(key: str, raw: str) -> str | int | float | bool:
     value = raw.lower()
-    if key == "match_mode" and value in MATCH_MODES:
-        return value
-    if key == "remove_action" and value in {"ban", "kick"}:
-        return value
-    if key in {"announce_in_group", "delete_join_message"} and value in {"on", "off"}:
+    if key == "delete_join_message" and value in {"on", "off"}:
         return value == "on"
     if key == "name_similarity_threshold" and 0 <= float(value) <= 1:
         return float(value)
@@ -187,23 +179,22 @@ def register_management_handlers(
             heading,
             f"نام‌های محافظت‌شده: {len(names)} · /names",
             f"عکس‌های مرجع: {photo_count}",
-            f"حالت تشخیص: {settings.match_mode}",
+            "حالت تشخیص: نام یا عکس (or) · هنگام ورود و ارسال پیام",
             f"آستانه شباهت نام: {settings.name_similarity_threshold:.0%}",
             f"حداکثر فاصله هش عکس: {settings.photo_hash_max_distance}",
-            f"اقدام: {settings.remove_action}",
-            f"هشدار گروه: {'روشن' if settings.announce_in_group else 'خاموش'}",
+            "اقدام: هشدار عمومی، سپس بن",
             f"حذف پیام ورود: {'روشن' if settings.delete_join_message else 'خاموش'}",
         ]
         if chat_id:
             lines.insert(1, f"پایش: {'فعال' if settings.enabled else 'غیرفعال'}")
             lines.extend(await _group_permissions(context.bot, chat_id))
-        if not names and settings.match_mode in {"and", "name"}:
+        if not names:
             lines.append("نام مرجع موجود نیست. از /addname یا /sync استفاده کنید.")
-        if not photo_count and settings.match_mode == "and":
-            lines.append("برای حالت and عکس مرجع لازم است. از /sync یا /addphoto استفاده کنید.")
+        if not photo_count:
+            lines.append("برای تشخیص از روی عکس، از /sync یا /addphoto استفاده کنید.")
         stats = service.store.get_stats(chat_id or None)
         lines.append(
-            f"کل ورودهای بررسی‌شده: {stats['total_checks']} · "
+            f"بررسی‌های ثبت‌شده: {stats['total_checks']} · "
             f"کل موارد مشکوک: {stats['total_impersonators']}"
         )
         await _reply_lines(msg, lines)
@@ -306,17 +297,22 @@ def register_management_handlers(
         if not settings.enabled:
             outcome = "پایش گروه خاموش است."
         elif user.is_bot or user.id in service.effective_whitelist:
-            outcome = "این حساب از بررسی خودکار ورود معاف است."
+            outcome = "این حساب از بررسی خودکار هنگام ورود و ارسال پیام معاف است."
         elif result.is_impersonator:
+            reasons = []
+            if result.name_result.matched:
+                reasons.append("نام")
+            if result.photo_result.matched:
+                reasons.append("عکس")
             outcome = (
-                f"طبق تنظیم فعلی در زمان ورود برای اقدام {settings.remove_action} انتخاب می‌شود."
+                f"تطبیق {' و '.join(reasons)} کافی است. در بررسی خودکار هشدار می‌دهد و بن می‌کند."
             )
         else:
             outcome = "طبق تنظیم فعلی تطبیق کافی برای حذف وجود ندارد."
         name = result.name_result
         photo = result.photo_result
         await msg.reply_text(
-            f"بررسی آزمایشی حساب {user.id} · حالت {settings.match_mode}\n"
+            f"بررسی آزمایشی حساب {user.id} · حالت نام یا عکس (or)\n"
             f"نام: {name.score:.0%} · مرجع: {name.matched_target or 'ندارد'} · "
             f"{'مطابق' if name.matched else 'زیر آستانه'}\n"
             f"عکس‌های قابل خواندن: {len(photos)} · عکس‌های مرجع: {len(service.reference_photos)}\n"

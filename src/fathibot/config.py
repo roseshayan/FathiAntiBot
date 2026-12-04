@@ -8,25 +8,34 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
+ALERT_INTRO = "⚠️ هشدار امنیتی: حسابی با نام یا عکس مشابه یک پروفایل محافظت‌شده شناسایی شد."
 DEFAULT_ALERT_MESSAGE = (
-    "⚠️ هشدار امنیتی: حسابی مشابه یکی از پروفایل‌های محافظت‌شده از گروه حذف شد.\n"
+    f"{ALERT_INTRO}\n"
     "👤 نام: {full_name}\n"
     "🆔 آیدی عددی: {user_id}\n"
     "🚫 لطفاً به هیچ پیام خصوصی (PV) از طرف اکانت‌های مشابه اعتماد نکنید!"
 )
-MATCH_MODES = {"and", "or", "name"}
+LEGACY_ALERT_INTROS = (
+    "⚠️ هشدار امنیتی: حسابی مشابه یکی از پروفایل‌های محافظت‌شده از گروه حذف شد.",
+    "⚠️ هشدار امنیتی: یک اکانت جعلی/کلاهبردار با نام و عکس پروفایل مدیر "
+    "وارد گروه شد و بلافاصله حذف گردید.",
+)
 
 
 @dataclass(frozen=True, slots=True)
 class GroupSettings:
     enabled: bool
-    match_mode: str
     name_similarity_threshold: float
     photo_hash_max_distance: int
-    remove_action: str
     delete_join_message: bool
-    announce_in_group: bool
     group_alert_message: str
+
+
+def pre_ban_alert_template(template: str) -> str:
+    for intro in LEGACY_ALERT_INTROS:
+        if template.startswith(intro):
+            return ALERT_INTRO + template[len(intro):]
+    return template
 
 
 def _parse_int_set(raw: str | None) -> set[int]:
@@ -67,11 +76,7 @@ class BotConfig:
     target_usernames: list[str] = field(default_factory=list)
     name_similarity_threshold: float = 0.85
     photo_hash_max_distance: int = 10
-    match_mode: str = "and"
-
-    remove_action: str = "ban"
     delete_join_message: bool = False
-    announce_in_group: bool = True
     group_alert_message: str = DEFAULT_ALERT_MESSAGE
 
     data_dir: Path = field(default_factory=lambda: Path("data"))
@@ -106,12 +111,9 @@ class BotConfig:
     def group_defaults(self, chat_id: int) -> GroupSettings:
         return GroupSettings(
             enabled=not self.allowed_group_ids or chat_id in self.allowed_group_ids,
-            match_mode=self.match_mode,
             name_similarity_threshold=self.name_similarity_threshold,
             photo_hash_max_distance=self.photo_hash_max_distance,
-            remove_action=self.remove_action,
             delete_join_message=self.delete_join_message,
-            announce_in_group=self.announce_in_group,
             group_alert_message=self.group_alert_message,
         )
 
@@ -140,14 +142,6 @@ class BotConfig:
         raw_log_chat = os.getenv("LOG_CHAT_ID", "").strip()
         log_chat_id = int(raw_log_chat) if raw_log_chat else None
 
-        match_mode = os.getenv("MATCH_MODE", "and").strip().lower()
-        if match_mode not in MATCH_MODES:
-            raise ValueError("MATCH_MODE must be 'and', 'or', or 'name'.")
-
-        remove_action = os.getenv("REMOVE_ACTION", "ban").strip().lower()
-        if remove_action not in {"ban", "kick"}:
-            raise ValueError("REMOVE_ACTION must be 'ban' or 'kick'.")
-
         raw_alert = os.getenv("GROUP_ALERT_MESSAGE", "").strip()
         group_alert_message = raw_alert.replace("\\n", "\n") if raw_alert else DEFAULT_ALERT_MESSAGE
 
@@ -164,10 +158,7 @@ class BotConfig:
             ],
             name_similarity_threshold=float(os.getenv("NAME_SIMILARITY_THRESHOLD", "0.85")),
             photo_hash_max_distance=int(os.getenv("PHOTO_HASH_MAX_DISTANCE", "10")),
-            match_mode=match_mode,
-            remove_action=remove_action,
             delete_join_message=_parse_bool(os.getenv("DELETE_JOIN_MESSAGE"), False),
-            announce_in_group=_parse_bool(os.getenv("ANNOUNCE_IN_GROUP"), True),
             group_alert_message=group_alert_message,
             data_dir=Path(os.getenv("DATA_DIR", "data")),
             logs_dir=Path(os.getenv("LOGS_DIR", "logs")),

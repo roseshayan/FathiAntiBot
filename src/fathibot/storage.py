@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from logging.handlers import RotatingFileHandler
@@ -13,7 +15,7 @@ from pathlib import Path
 
 @dataclass(slots=True)
 class JoinIncident:
-    """Complete record of a group join evaluation or impersonation incident."""
+    """Record of a join evaluation or an impersonation incident."""
 
     timestamp_utc: str
     chat_id: int
@@ -34,6 +36,7 @@ class JoinIncident:
     is_impersonator: bool
     action_taken: str
     saved_photo_path: str | None = None
+    source: str = "join"
 
 
 def setup_logging(log_file: Path, level: str = "INFO") -> None:
@@ -81,13 +84,15 @@ class IncidentStore:
         self.scammer_photos_dir.mkdir(parents=True, exist_ok=True)
         self._init_db()
 
-    def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.row_factory = sqlite3.Row
+            yield conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS join_events (
@@ -110,10 +115,16 @@ class IncidentStore:
                     matched_photo_name TEXT,
                     is_impersonator INTEGER NOT NULL,
                     action_taken TEXT NOT NULL,
-                    saved_photo_path TEXT
+                    saved_photo_path TEXT,
+                    source TEXT NOT NULL DEFAULT 'join'
                 )
                 """
             )
+            columns = conn.execute("PRAGMA table_info(join_events)").fetchall()
+            if not any(column["name"] == "source" for column in columns):
+                conn.execute(
+                    "ALTER TABLE join_events ADD COLUMN source TEXT NOT NULL DEFAULT 'join'"
+                )
             conn.execute(
                 """
                 CREATE INDEX IF NOT EXISTS idx_join_events_impersonator
@@ -164,8 +175,8 @@ class IncidentStore:
                     first_name, last_name, full_name, normalized_name, bio,
                     name_score, name_matched, matched_target_name,
                     photo_distance, photo_matched, matched_photo_name,
-                    is_impersonator, action_taken, saved_photo_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    is_impersonator, action_taken, saved_photo_path, source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     incident.timestamp_utc,
@@ -187,6 +198,7 @@ class IncidentStore:
                     int(incident.is_impersonator),
                     incident.action_taken,
                     incident.saved_photo_path,
+                    incident.source,
                 ),
             )
             row_id = int(cursor.lastrowid or 0)

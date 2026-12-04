@@ -72,9 +72,7 @@ def main() -> None:
     register_handlers(application, service)
 
     logger.info(
-        "Starting FathiBotAnti (mode=%s, action=%s, targets=%s)",
-        config.match_mode,
-        config.remove_action,
+        "Starting FathiBotAnti (name or photo match, warn and ban, targets=%s)",
         sorted(config.target_user_ids),
     )
     application.run_polling(
