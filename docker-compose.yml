@@ -1,0 +1,16 @@
+services:
+  fathibot:
+    build: .
+    image: fathibot-anti:latest
+    container_name: fathibot-anti
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      - ./data:/app/data
+      - ./logs:/app/logs
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "5"

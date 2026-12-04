@@ -1,0 +1,25 @@
+[Unit]
+Description=FathiBotAnti Telegram Anti-Impersonation Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=fathibot
+Group=fathibot
+WorkingDirectory=/opt/fathibot-anti
+EnvironmentFile=/opt/fathibot-anti/.env
+ExecStart=/opt/fathibot-anti/.venv/bin/fathibot
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ReadWritePaths=/opt/fathibot-anti/data /opt/fathibot-anti/logs
+
+[Install]
+WantedBy=multi-user.target
