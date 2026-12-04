@@ -11,31 +11,40 @@ INSTALL_DIR="/opt/fathibot-anti"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
+export DEBIAN_FRONTEND=noninteractive
+APT_OPTS=(-y -o DPkg::Lock::Timeout=120)
+
 if [[ "${EUID}" -ne 0 ]]; then
   echo "Please run as root (e.g., sudo bash deploy/install-ubuntu24.sh ${MODE})"
   exit 1
 fi
+
+sync_to_install_dir() {
+  mkdir -p "${INSTALL_DIR}"
+  if [[ "${REPO_ROOT}" != "${INSTALL_DIR}" ]]; then
+    cp -a "${REPO_ROOT}/." "${INSTALL_DIR}/"
+  fi
+  cd "${INSTALL_DIR}"
+}
 
 echo "==> Installing FathiBotAnti on Ubuntu 24.04 (mode: ${MODE})..."
 
 if [[ "${MODE}" == "--docker" ]]; then
   if ! command -v docker >/dev/null 2>&1; then
     echo "==> Installing Docker Engine & Compose plugin..."
-    apt-get update -y
-    apt-get install -y ca-certificates curl gnupg
+    apt-get update "${APT_OPTS[@]}"
+    apt-get install "${APT_OPTS[@]}" ca-certificates curl gnupg
     install -m 0755 -d /etc/apt/keyrings
-    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+    curl -fsSL https://download.docker.com/linux/ubuntu/gpg | gpg --dearmor --yes -o /etc/apt/keyrings/docker.gpg
     chmod a+r /etc/apt/keyrings/docker.gpg
     echo \
       "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
       $(. /etc/os-release && echo "${VERSION_CODENAME}") stable" | tee /etc/apt/sources.list.d/docker.list >/dev/null
-    apt-get update -y
-    apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+    apt-get update "${APT_OPTS[@]}"
+    apt-get install "${APT_OPTS[@]}" docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
   fi
 
-  mkdir -p "${INSTALL_DIR}"
-  cp -a "${REPO_ROOT}/." "${INSTALL_DIR}/"
-  cd "${INSTALL_DIR}"
+  sync_to_install_dir
 
   if [[ ! -f .env ]]; then
     cp .env.example .env
@@ -51,17 +60,17 @@ if [[ "${MODE}" == "--docker" ]]; then
   echo "==> FathiBotAnti is running in Docker! View logs with: docker compose logs -f"
 
 elif [[ "${MODE}" == "--systemd" ]]; then
-  apt-get update -y
-  apt-get install -y python3 python3-venv python3-pip
+  echo "==> Checking Python 3.12 & venv..."
+  apt-get update "${APT_OPTS[@]}"
+  apt-get install "${APT_OPTS[@]}" python3 python3-venv python3-pip
 
   if ! id -u fathibot >/dev/null 2>&1; then
     useradd --system --home-dir "${INSTALL_DIR}" --shell /usr/sbin/nologin fathibot
   fi
 
-  mkdir -p "${INSTALL_DIR}"
-  cp -a "${REPO_ROOT}/." "${INSTALL_DIR}/"
-  cd "${INSTALL_DIR}"
+  sync_to_install_dir
 
+  echo "==> Creating virtual environment and installing dependencies..."
   python3 -m venv .venv
   .venv/bin/pip install --upgrade pip
   .venv/bin/pip install -r requirements.txt
