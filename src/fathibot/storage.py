@@ -1,4 +1,4 @@
-"""Forensic logging, SQLite incident storage, and dynamic whitelist persistence."""
+"""Forensic logging and SQLite storage for incidents and bot settings."""
 
 from __future__ import annotations
 
@@ -128,6 +128,26 @@ class IncidentStore:
                 )
                 """
             )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS group_settings (
+                    chat_id INTEGER NOT NULL,
+                    setting TEXT NOT NULL,
+                    value TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, setting)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS protected_names (
+                    chat_id INTEGER NOT NULL,
+                    normalized_name TEXT NOT NULL,
+                    display_name TEXT NOT NULL,
+                    PRIMARY KEY (chat_id, normalized_name)
+                )
+                """
+            )
 
     def save_scammer_photo(self, user_id: int, photo_bytes: bytes) -> Path:
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
@@ -189,16 +209,19 @@ class IncidentStore:
             rows = conn.execute(query, params).fetchall()
         return [dict(row) for row in rows]
 
-    def get_stats(self) -> dict[str, int]:
+    def get_stats(self, chat_id: int | None = None) -> dict[str, int]:
+        query = """
+            SELECT COUNT(*) AS total_checks,
+                COUNT(CASE WHEN is_impersonator = 1 THEN 1 END) AS total_impersonators
+            FROM join_events
+        """
+        params = ()
+        if chat_id is not None:
+            query += " WHERE chat_id = ?"
+            params = (chat_id,)
         with self._connect() as conn:
-            total_checks = conn.execute("SELECT COUNT(*) FROM join_events").fetchone()[0]
-            total_impersonators = conn.execute(
-                "SELECT COUNT(*) FROM join_events WHERE is_impersonator = 1"
-            ).fetchone()[0]
-        return {
-            "total_checks": int(total_checks),
-            "total_impersonators": int(total_impersonators),
-        }
+            row = conn.execute(query, params).fetchone()
+        return dict(row)
 
     def add_whitelist(self, user_id: int) -> None:
         now = datetime.now(UTC).isoformat()
@@ -216,3 +239,63 @@ class IncidentStore:
         with self._connect() as conn:
             rows = conn.execute("SELECT user_id FROM whitelist").fetchall()
         return {int(row["user_id"]) for row in rows}
+
+    def get_group_ids(self) -> set[int]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT chat_id FROM group_settings "
+                "UNION SELECT chat_id FROM protected_names WHERE chat_id != 0"
+            ).fetchall()
+        return {row["chat_id"] for row in rows}
+
+    def get_group_overrides(self, chat_id: int) -> dict[str, str | int | float | bool]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT setting, value FROM group_settings WHERE chat_id = ?", (chat_id,)
+            ).fetchall()
+        return {row["setting"]: json.loads(row["value"]) for row in rows}
+
+    def set_group_override(
+        self, chat_id: int, setting: str, value: str | int | float | bool
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO group_settings (chat_id, setting, value) VALUES (?, ?, ?)
+                ON CONFLICT (chat_id, setting) DO UPDATE SET value = excluded.value
+                """,
+                (chat_id, setting, json.dumps(value, ensure_ascii=False)),
+            )
+
+    def reset_group_override(self, chat_id: int, setting: str) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "DELETE FROM group_settings WHERE chat_id = ? AND setting = ?", (chat_id, setting)
+            )
+
+    def get_protected_names(self, chat_id: int = 0) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT display_name FROM protected_names
+                WHERE chat_id = ? ORDER BY normalized_name
+                """,
+                (chat_id,),
+            ).fetchall()
+        return [row["display_name"] for row in rows]
+
+    def add_protected_name(self, chat_id: int, normalized_name: str, display_name: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "INSERT OR IGNORE INTO protected_names VALUES (?, ?, ?)",
+                (chat_id, normalized_name, display_name),
+            )
+            return cursor.rowcount > 0
+
+    def remove_protected_name(self, chat_id: int, normalized_name: str) -> bool:
+        with self._connect() as conn:
+            cursor = conn.execute(
+                "DELETE FROM protected_names WHERE chat_id = ? AND normalized_name = ?",
+                (chat_id, normalized_name),
+            )
+            return cursor.rowcount > 0

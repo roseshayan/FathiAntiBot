@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import time
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from telegram import Bot, ChatMember, ChatMemberUpdated, Update, User
-from telegram.constants import ChatMemberStatus, ChatType, ParseMode
+from telegram import Bot, ChatFullInfo, ChatMember, ChatMemberUpdated, Update, User
+from telegram.constants import ChatMemberStatus, ParseMode
 from telegram.error import TelegramError
 from telegram.ext import (
     Application,
@@ -20,19 +22,21 @@ from telegram.ext import (
     filters,
 )
 
-from fathibot.config import BotConfig
+from fathibot.config import BotConfig, GroupSettings
 from fathibot.detector import (
+    DetectionResult,
     ReferencePhoto,
     evaluate_impersonation,
     load_reference_photos,
     normalize_name,
 )
+from fathibot.management import GROUP_TYPES, register_management_handlers
 from fathibot.storage import IncidentStore, JoinIncident
 
 logger = logging.getLogger(__name__)
 
 
-def build_full_name(user: User) -> str:
+def build_full_name(user: User | ChatFullInfo) -> str:
     """Combine Telegram first_name and last_name cleanly."""
     parts = [p.strip() for p in (user.first_name or "", user.last_name or "") if p and p.strip()]
     return " ".join(parts)
@@ -58,27 +62,53 @@ def is_join_transition(update: ChatMemberUpdated) -> bool:
     )
 
 
+@dataclass(slots=True)
+class RecentJoin:
+    timestamp: float
+    event_time: datetime | None
+    member_update_id: int | None
+    message_id: int | None
+    delete_join_message: bool = False
+
+    def matches(
+        self, event_time: datetime | None, member_update_id: int | None, message_id: int | None
+    ) -> bool:
+        if member_update_id is not None and self.member_update_id is not None:
+            return self.member_update_id == member_update_id
+        if message_id is not None and self.message_id is not None:
+            return self.message_id == message_id
+        return self.event_time == event_time
+
+
 class AntiImpersonationService:
     """Stateful service coordinating detection, syncing, enforcement, and logging."""
 
     def __init__(self, config: BotConfig, store: IncidentStore) -> None:
         self.config = config
         self.store = store
-        self.synced_names: list[str] = []
+        self.synced_names: dict[int, str] = {}
         self.reference_photos: list[ReferencePhoto] = []
-        self._recent_joins: dict[tuple[int, int], float] = {}
+        self._recent_joins: dict[tuple[int, int], RecentJoin] = {}
+        self._sync_lock = asyncio.Lock()
         self.reload_reference_photos()
 
     @property
     def effective_target_names(self) -> list[str]:
-        seen: set[str] = set()
-        merged: list[str] = []
-        for name in [*self.config.target_names, *self.synced_names]:
-            cleaned = name.strip()
-            if cleaned and cleaned not in seen:
-                seen.add(cleaned)
-                merged.append(cleaned)
-        return merged
+        names = [*self.config.target_names, *self.synced_names.values()]
+        names.extend(self.store.get_protected_names())
+        return list(dict.fromkeys(name.strip() for name in names if name.strip()))
+
+    def target_names_for(self, chat_id: int) -> list[str]:
+        names = self.effective_target_names + self.store.get_protected_names(chat_id)
+        return list(dict.fromkeys(names))
+
+    def group_settings(self, chat_id: int) -> GroupSettings:
+        return replace(
+            self.config.group_defaults(chat_id), **self.store.get_group_overrides(chat_id)
+        )
+
+    def known_group_ids(self) -> set[int]:
+        return self.config.allowed_group_ids | self.store.get_group_ids()
 
     @property
     def effective_whitelist(self) -> set[int]:
@@ -88,71 +118,93 @@ class AntiImpersonationService:
         self.reference_photos = load_reference_photos(self.config.reference_photos_dir)
         logger.info("Loaded %d reference photo(s)", len(self.reference_photos))
 
-    def _is_duplicate_join(self, chat_id: int, user_id: int, ttl_seconds: float = 30.0) -> bool:
+    def _prune_recent_joins(self, ttl_seconds: float = 30.0) -> float:
         now = time.monotonic()
-        expired = [k for k, ts in self._recent_joins.items() if now - ts > ttl_seconds]
+        expired = [
+            key for key, join in self._recent_joins.items() if now - join.timestamp > ttl_seconds
+        ]
         for key in expired:
             del self._recent_joins[key]
+        return now
 
-        key = (chat_id, user_id)
-        if key in self._recent_joins:
-            return True
-        self._recent_joins[key] = now
-        return False
+    async def _get_target_profile(
+        self, bot: Bot, target_id: int, chat_ids: list[int]
+    ) -> User | ChatFullInfo | None:
+        try:
+            return await bot.get_chat(target_id)
+        except TelegramError:
+            # The private chat may be unknown to Telegram until the user starts the bot.
+            for chat_id in chat_ids:
+                try:
+                    member = await bot.get_chat_member(chat_id, target_id)
+                except TelegramError:
+                    continue
+                if is_member_present(member):
+                    return member.user
+        logger.warning("Could not read the display name for protected user %s", target_id)
+        return None
 
-    async def sync_target_profiles(self, bot: Bot) -> tuple[list[str], int]:
+    async def sync_target_profiles(
+        self, bot: Bot, chat_id: int | None = None
+    ) -> tuple[list[str], int]:
         """Fetch latest display names and profile photos for all TARGET_USER_IDS."""
-        new_names: list[str] = []
-        downloaded_photos = 0
-
-        for target_id in self.config.target_user_ids:
-            try:
-                chat_info = await bot.get_chat(target_id)
-                parts = [
-                    p.strip()
-                    for p in (chat_info.first_name or "", chat_info.last_name or "")
-                    if p and p.strip()
-                ]
-                full_name = " ".join(parts)
-                if full_name:
-                    new_names.append(full_name)
-                if (
-                    chat_info.username
-                    and chat_info.username.lower() not in self.config.target_usernames
-                ):
-                    self.config.target_usernames.append(chat_info.username.lower())
-            except TelegramError as exc:
-                logger.warning("Failed to fetch target user %s info: %s", target_id, exc)
-
-            try:
-                photos = await bot.get_user_profile_photos(target_id, limit=5)
-                prefix = f"auto_{target_id}_"
-                for existing in self.config.reference_photos_dir.glob(f"{prefix}*.jpg"):
-                    existing.unlink(missing_ok=True)
-
-                for idx, sizes in enumerate(photos.photos):
-                    if not sizes:
-                        continue
-                    tg_file = await bot.get_file(sizes[-1].file_id)
-                    buf = bytearray()
-                    await tg_file.download_as_bytearray(buf)
-                    out_path = self.config.reference_photos_dir / f"{prefix}{idx}.jpg"
-                    out_path.write_bytes(bytes(buf))
-                    downloaded_photos += 1
-            except TelegramError as exc:
-                logger.warning("Failed to fetch target user %s photos: %s", target_id, exc)
-
-        if new_names:
-            self.synced_names = new_names
-
-        self.reload_reference_photos()
-        logger.info(
-            "Target sync complete: names=%s, synced_photos=%d, total_ref_photos=%d",
-            self.effective_target_names,
-            downloaded_photos,
-            len(self.reference_photos),
+        group_ids = sorted(
+            group_id
+            for group_id in self.known_group_ids()
+            if self.group_settings(group_id).enabled
         )
-        return self.effective_target_names, len(self.reference_photos)
+        if chat_id is not None:
+            group_ids = [chat_id, *(gid for gid in group_ids if gid != chat_id)]
+        async with self._sync_lock:
+            for target_id in sorted(self.config.target_user_ids):
+                profile = await self._get_target_profile(bot, target_id, group_ids)
+                if profile is not None:
+                    full_name = build_full_name(profile)
+                    if full_name:
+                        self.synced_names[target_id] = full_name
+                    username = (profile.username or "").lower()
+                    if username and username not in self.config.target_usernames:
+                        self.config.target_usernames.append(username)
+                await self._sync_reference_photos(bot, target_id)
+
+            self.reload_reference_photos()
+            logger.info(
+                "Target sync complete: names=%s, total_ref_photos=%d",
+                self.effective_target_names,
+                len(self.reference_photos),
+            )
+            return self.effective_target_names, len(self.reference_photos)
+
+    async def _sync_reference_photos(self, bot: Bot, target_id: int) -> None:
+        try:
+            photos = await bot.get_user_profile_photos(target_id, limit=5)
+            downloaded = [
+                await self._download_photo(bot, sizes[-1].file_id)
+                for sizes in photos.photos
+                if sizes
+            ]
+        except TelegramError as exc:
+            logger.warning("Failed to fetch target user %s photos: %s", target_id, exc)
+            return
+
+        prefix = f"auto_{target_id}_"
+        directory = self.config.reference_photos_dir
+        existing = set(directory.glob(f"{prefix}*.jpg"))
+        for idx, raw_bytes in enumerate(downloaded):
+            path = directory / f"{prefix}{idx}.jpg"
+            path.write_bytes(raw_bytes)
+            existing.discard(path)
+        for path in existing:
+            path.unlink(missing_ok=True)
+        if not downloaded:
+            logger.warning("Telegram returned no visible profile photos for target %s", target_id)
+
+    @staticmethod
+    async def _download_photo(bot: Bot, file_id: str) -> bytes:
+        tg_file = await bot.get_file(file_id)
+        buf = bytearray()
+        await tg_file.download_as_bytearray(buf)
+        return bytes(buf)
 
     async def _download_user_photos(self, bot: Bot, user_id: int, limit: int = 3) -> list[bytes]:
         raw_photos: list[bytes] = []
@@ -166,13 +218,25 @@ class AntiImpersonationService:
             if not sizes:
                 continue
             try:
-                tg_file = await bot.get_file(sizes[-1].file_id)
-                buf = bytearray()
-                await tg_file.download_as_bytearray(buf)
-                raw_photos.append(bytes(buf))
+                raw_photos.append(await self._download_photo(bot, sizes[-1].file_id))
             except TelegramError as exc:
                 logger.debug("Could not download photo for user %s: %s", user_id, exc)
         return raw_photos
+
+    async def evaluate_user(
+        self, bot: Bot, user: User, settings: GroupSettings, target_names: list[str]
+    ) -> tuple[DetectionResult, list[bytes]]:
+        candidate_photos = await self._download_user_photos(bot, user.id)
+        result = evaluate_impersonation(
+            candidate_name=build_full_name(user),
+            candidate_photos=candidate_photos,
+            target_names=target_names,
+            reference_photos=self.reference_photos,
+            name_threshold=settings.name_similarity_threshold,
+            photo_max_distance=settings.photo_hash_max_distance,
+            match_mode=settings.match_mode,
+        )
+        return result, candidate_photos
 
     async def _fetch_user_bio(self, bot: Bot, user_id: int) -> str | None:
         try:
@@ -188,57 +252,72 @@ class AntiImpersonationService:
         chat_title: str,
         user: User,
         join_message_id: int | None = None,
+        *,
+        event_time: datetime | None = None,
+        member_update_id: int | None = None,
     ) -> None:
         """Evaluate a newly joined user and enforce removal + logging if impersonator."""
         if user.is_bot or user.id == bot.id:
             return
 
-        if self.config.allowed_group_ids and chat_id not in self.config.allowed_group_ids:
+        settings = self.group_settings(chat_id)
+        if not settings.enabled:
+            logger.info("Join skipped | chat=%s | monitoring disabled", chat_id)
             return
 
         if user.id in self.effective_whitelist:
             logger.debug("Skipping whitelisted user %s in chat %s", user.id, chat_id)
             return
 
-        if self._is_duplicate_join(chat_id, user.id):
+        now = self._prune_recent_joins()
+        join_key = (chat_id, user.id)
+        recent_join = self._recent_joins.get(join_key)
+        if recent_join is not None and recent_join.matches(
+            event_time, member_update_id, join_message_id
+        ):
+            if member_update_id is not None:
+                recent_join.member_update_id = member_update_id
+            if join_message_id is not None:
+                recent_join.message_id = join_message_id
+            if recent_join.delete_join_message and join_message_id is not None:
+                await self._delete_join_message(bot, chat_id, join_message_id)
+                recent_join.delete_join_message = False
             return
 
-        target_names = self.effective_target_names
+        target_names = self.target_names_for(chat_id)
         if not target_names and not self.reference_photos:
-            logger.warning("No target names or reference photos configured; skipping check.")
+            logger.warning("Join skipped | chat=%s | no protected names or photos", chat_id)
             return
+        recent_join = RecentJoin(now, event_time, member_update_id, join_message_id)
+        self._recent_joins[join_key] = recent_join
 
         full_name = build_full_name(user)
-        candidate_photos = await self._download_user_photos(bot, user.id, limit=3)
-        bio = await self._fetch_user_bio(bot, user.id)
-
-        result = evaluate_impersonation(
-            candidate_name=full_name,
-            candidate_photos=candidate_photos,
-            target_names=target_names,
-            reference_photos=self.reference_photos,
-            name_threshold=self.config.name_similarity_threshold,
-            photo_max_distance=self.config.photo_hash_max_distance,
-            match_mode=self.config.match_mode,
-        )
+        result, candidate_photos = await self.evaluate_user(bot, user, settings, target_names)
 
         saved_photo_path: str | None = None
         action_taken = "allowed"
 
         if result.is_impersonator:
-            if candidate_photos:
-                saved_path = self.store.save_scammer_photo(user.id, candidate_photos[0])
-                saved_photo_path = str(saved_path)
-
             action_taken = await self._enforce_removal(
                 bot=bot,
                 chat_id=chat_id,
                 user=user,
                 full_name=full_name,
                 join_message_id=join_message_id,
+                settings=settings,
                 name_score=result.name_result.score,
                 photo_distance=result.photo_result.distance,
             )
+            if action_taken in {"ban", "kick"}:
+                recent_join.delete_join_message = (
+                    settings.delete_join_message and join_message_id is None
+                )
+            if candidate_photos:
+                try:
+                    saved_path = self.store.save_scammer_photo(user.id, candidate_photos[0])
+                    saved_photo_path = str(saved_path)
+                except OSError:
+                    logger.exception("Could not save profile photo for user %s", user.id)
 
         incident = JoinIncident(
             timestamp_utc=datetime.now(UTC).isoformat(),
@@ -250,7 +329,7 @@ class AntiImpersonationService:
             last_name=user.last_name or "",
             full_name=full_name,
             normalized_name=normalize_name(full_name),
-            bio=bio,
+            bio=await self._fetch_user_bio(bot, user.id),
             name_score=result.name_result.score,
             name_matched=result.name_result.matched,
             matched_target_name=result.name_result.matched_target,
@@ -279,13 +358,24 @@ class AntiImpersonationService:
             await self._notify_admin_log_chat(bot, incident)
         else:
             logger.info(
-                "Join allowed | chat=%s | user=%s | name='%s' (score=%.2f) | photo_dist=%s",
+                "Join allowed | chat=%s | user=%s | mode=%s | name='%s' (score=%.2f) | "
+                "photo_dist=%s | visible_photos=%s | reference_photos=%s",
                 chat_id,
                 user.id,
+                settings.match_mode,
                 full_name,
                 result.name_result.score,
                 result.photo_result.distance,
+                len(candidate_photos),
+                len(self.reference_photos),
             )
+
+    @staticmethod
+    async def _delete_join_message(bot: Bot, chat_id: int, message_id: int) -> None:
+        try:
+            await bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except TelegramError as exc:
+            logger.debug("Could not delete join message %s: %s", message_id, exc)
 
     async def _enforce_removal(
         self,
@@ -294,11 +384,12 @@ class AntiImpersonationService:
         user: User,
         full_name: str,
         join_message_id: int | None,
+        settings: GroupSettings,
         name_score: float,
         photo_distance: int | None,
     ) -> str:
         """Ban/kick the impersonator, optionally delete join message, and post group alert."""
-        action = self.config.remove_action
+        action = settings.remove_action
         try:
             await bot.ban_chat_member(chat_id=chat_id, user_id=user.id)
             if action == "kick":
@@ -311,16 +402,13 @@ class AntiImpersonationService:
             logger.error("Failed to %s user %s in chat %s: %s", action, user.id, chat_id, exc)
             return f"failed_{action}: {exc}"
 
-        if self.config.delete_join_message and join_message_id is not None:
-            try:
-                await bot.delete_message(chat_id=chat_id, message_id=join_message_id)
-            except TelegramError as exc:
-                logger.debug("Could not delete join message %s: %s", join_message_id, exc)
+        if settings.delete_join_message and join_message_id is not None:
+            await self._delete_join_message(bot, chat_id, join_message_id)
 
-        if self.config.announce_in_group:
+        if settings.announce_in_group:
             username_display = f"@{user.username}" if user.username else "ندارد"
             try:
-                alert_text = self.config.group_alert_message.format(
+                alert_text = settings.group_alert_message.format(
                     user_id=user.id,
                     full_name=full_name or "بدون نام",
                     username=username_display,
@@ -328,7 +416,7 @@ class AntiImpersonationService:
                     photo_distance=photo_distance if photo_distance is not None else "-",
                 )
             except (KeyError, ValueError):
-                alert_text = self.config.group_alert_message
+                alert_text = settings.group_alert_message
             try:
                 await bot.send_message(chat_id=chat_id, text=alert_text)
             except TelegramError as exc:
@@ -388,7 +476,7 @@ def register_handlers(
 
     async def on_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         cmu = update.chat_member
-        if cmu is None or cmu.chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
+        if cmu is None or cmu.chat.type not in GROUP_TYPES:
             return
         if not is_join_transition(cmu):
             return
@@ -397,6 +485,8 @@ def register_handlers(
             chat_id=cmu.chat.id,
             chat_title=cmu.chat.title or str(cmu.chat.id),
             user=cmu.new_chat_member.user,
+            event_time=cmu.date,
+            member_update_id=update.update_id,
         )
 
     async def on_new_members_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -404,7 +494,7 @@ def register_handlers(
         chat = update.effective_chat
         if msg is None or chat is None or not msg.new_chat_members:
             return
-        if chat.type not in {ChatType.GROUP, ChatType.SUPERGROUP}:
+        if chat.type not in GROUP_TYPES:
             return
         for member in msg.new_chat_members:
             await service.process_join(
@@ -413,6 +503,7 @@ def register_handlers(
                 chat_title=chat.title or str(chat.id),
                 user=member,
                 join_message_id=msg.message_id,
+                event_time=msg.date,
             )
 
     async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -427,7 +518,12 @@ def register_handlers(
         await msg.reply_text(
             "🛡 ربات ضد-جعل فعال است.\n\n"
             "دستورات مدیریت:\n"
-            "/status - وضعیت فعلی و آمار\n"
+            "/status - وضعیت پایش، دسترسی‌ها و مراجع تشخیص\n"
+            "/groups - گروه‌های ثبت‌شده\n"
+            "/group - راهنمای فعال‌سازی و تنظیم هر گروه\n"
+            "/addname، /delname، /names - مدیریت نام‌های محافظت‌شده\n"
+            "/variants <نام> - نمایش نمونه‌های مشابه\n"
+            "/check <user_id> - بررسی آزمایشی حساب در گروه\n"
             "/sync - همگام‌سازی خودکار اسم و عکس پروفایل مدیر\n"
             "/logs - مشاهده آخرین کلاهبردارهای شناسایی‌شده\n"
             "/whitelist <user_id> - افزودن کاربر به لیست سفید\n"
@@ -448,34 +544,16 @@ def register_handlers(
             parse_mode=ParseMode.MARKDOWN,
         )
 
-    async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-        msg = update.effective_message
-        if msg is None or not _is_admin(service.config, update.effective_user):
-            return
-
-        stats = service.store.get_stats()
-        names = ", ".join(service.effective_target_names) or "تنظیم نشده"
-        await msg.reply_text(
-            f"🛡 <b>وضعیت ربات</b>\n"
-            f"• نام‌های محافظت‌شده: {html.escape(names)}\n"
-            f"• تعداد عکس مرجع: {len(service.reference_photos)}\n"
-            f"• حالت تطبیق: <code>{service.config.match_mode}</code>\n"
-            f"• آستانه شباهت اسم: <code>{service.config.name_similarity_threshold:.0%}</code>\n"
-            f"• حداکثر فاصله هش عکس: <code>{service.config.photo_hash_max_distance}</code>\n"
-            f"• نوع برخورد: <code>{service.config.remove_action}</code>\n"
-            f"• کل ورودی‌های بررسی‌شده: {stats['total_checks']}\n"
-            f"• کل کلاهبردارهای حذف‌شده: {stats['total_impersonators']}",
-            parse_mode=ParseMode.HTML,
-        )
-
     async def cmd_sync(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         msg = update.effective_message
         if msg is None or not _is_admin(service.config, update.effective_user):
             return
-        names, photo_count = await service.sync_target_profiles(context.bot)
+        chat = update.effective_chat
+        group_id = chat.id if chat and chat.type in GROUP_TYPES else None
+        names, photo_count = await service.sync_target_profiles(context.bot, chat_id=group_id)
         await msg.reply_text(
-            f"✅ همگام‌سازی انجام شد.\n"
-            f"نام‌های فعال: {', '.join(names) or '-'}\n"
+            f"همگام‌سازی انجام شد.\n"
+            f"تعداد نام‌های مشترک: {len(names)} · /names\n"
             f"تعداد عکس‌های مرجع: {photo_count}"
         )
 
@@ -585,7 +663,7 @@ def register_handlers(
     )
     application.add_handler(CommandHandler(["start", "help"], cmd_start))
     application.add_handler(CommandHandler("id", cmd_id))
-    application.add_handler(CommandHandler("status", cmd_status))
+    register_management_handlers(application, service)
     application.add_handler(CommandHandler("sync", cmd_sync))
     application.add_handler(CommandHandler("logs", cmd_logs))
     application.add_handler(CommandHandler("whitelist", cmd_whitelist))

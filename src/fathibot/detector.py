@@ -133,6 +133,62 @@ def normalize_name(name: str) -> str:
     return re.sub(r"\s+", " ", "".join(tokens)).strip()
 
 
+_SCAMMER_NOISE_WORDS = {
+    "پشتیبانی",
+    "پشتیبان",
+    "ادمین",
+    "مدیر",
+    "اصلی",
+    "رسمی",
+    "فروش",
+    "مشاور",
+    "اکانت",
+    "دوم",
+    "جدید",
+    "پیوی",
+    "pv",
+    "dm",
+    "admin",
+    "support",
+    "official",
+    "owner",
+    "mod",
+    "real",
+    "vip",
+    "manager",
+    "help",
+}
+
+_LEET_MAP = str.maketrans(
+    {
+        "0": "o",
+        "1": "i",
+        "3": "e",
+        "4": "a",
+        "5": "s",
+        "7": "t",
+        "8": "b",
+        "@": "a",
+        "$": "s",
+    }
+)
+
+
+def _strip_noise_words(normalized: str) -> str:
+    tokens = [tok for tok in normalized.split() if tok not in _SCAMMER_NOISE_WORDS]
+    return " ".join(tokens)
+
+
+def _collapse_repeats(text: str) -> str:
+    return re.sub(r"(.)\1+", r"\1", text)
+
+
+def _fold_leet_if_latin(normalized: str) -> str:
+    if any("a" <= ch <= "z" for ch in normalized):
+        return normalized.translate(_LEET_MAP)
+    return normalized
+
+
 def compute_name_similarity(candidate_name: str, target_name: str) -> float:
     """Return similarity score in [0.0, 1.0] between candidate and target names."""
     cand_norm = normalize_name(candidate_name)
@@ -143,23 +199,103 @@ def compute_name_similarity(candidate_name: str, target_name: str) -> float:
     if cand_norm == target_norm:
         return 1.0
 
-    cand_compact = cand_norm.replace(" ", "")
-    target_compact = target_norm.replace(" ", "")
-    if cand_compact == target_compact:
-        return 0.99
+    cand_variants = [cand_norm, _fold_leet_if_latin(cand_norm)]
+    stripped_cand = _strip_noise_words(cand_norm)
+    if stripped_cand:
+        cand_variants.append(stripped_cand)
+        cand_variants.append(_fold_leet_if_latin(stripped_cand))
 
-    ratio = fuzz.ratio(cand_norm, target_norm) / 100.0
-    token_sort = fuzz.token_sort_ratio(cand_norm, target_norm) / 100.0
-    compact_ratio = fuzz.ratio(cand_compact, target_compact) / 100.0
-    best = max(ratio, token_sort, compact_ratio)
+    target_variants = [target_norm, _fold_leet_if_latin(target_norm)]
+    stripped_target = _strip_noise_words(target_norm)
+    if stripped_target:
+        target_variants.append(stripped_target)
 
-    # Catch cases where the scammer appends tags like "پشتیبانی" or "Admin".
-    if len(target_compact) >= 4:
-        boundary_pattern = rf"(?:^|\s){re.escape(target_norm)}(?:\s|$)"
-        if re.search(boundary_pattern, cand_norm):
-            best = max(best, 0.95)
+    best = 0.0
+    for c_var in cand_variants:
+        c_compact = c_var.replace(" ", "")
+        c_collapsed = _collapse_repeats(c_compact)
+        for t_var in target_variants:
+            t_compact = t_var.replace(" ", "")
+            t_collapsed = _collapse_repeats(t_compact)
+
+            if c_var == t_var:
+                return 1.0
+            if c_compact == t_compact or (len(t_collapsed) >= 4 and c_collapsed == t_collapsed):
+                best = max(best, 0.99)
+                continue
+
+            ratio = fuzz.ratio(c_var, t_var) / 100.0
+            token_sort = fuzz.token_sort_ratio(c_var, t_var) / 100.0
+            compact_ratio = fuzz.ratio(c_compact, t_compact) / 100.0
+            best = max(best, ratio, token_sort, compact_ratio)
+
+            # Catch cases where the scammer appends tags around the target name.
+            if len(t_compact) >= 4:
+                boundary_pattern = rf"(?:^|\s){re.escape(t_var)}(?:\s|$)"
+                if re.search(boundary_pattern, c_var):
+                    best = max(best, 0.95)
 
     return round(best, 4)
+
+
+def generate_name_variants(base_name: str) -> list[str]:
+    """Generate common scammer lookalike variations for preview/inspection."""
+    cleaned = base_name.strip()
+    if not cleaned:
+        return []
+
+    variants: list[str] = []
+
+    def _add(val: str) -> None:
+        if val and val != cleaned and val not in variants:
+            variants.append(val)
+
+    # 1. Spacing / Zero-Width / Kashida variants
+    _add(cleaned.replace(" ", ""))
+    _add(cleaned.replace(" ", "\u200c"))
+    _add(cleaned.replace(" ", "_"))
+    _add(cleaned.replace(" ", "."))
+
+    # 2. Persian <-> Arabic character swaps
+    ar_swap = cleaned.replace("ی", "ي").replace("ک", "ك").replace("ه", "ة")
+    _add(ar_swap)
+
+    # 3. Kashida stretching (for Persian/Arabic)
+    if any("\u0600" <= ch <= "\u06ff" for ch in cleaned):
+        words = cleaned.split()
+        if words:
+            _add(f"{words[0]}ـ " + " ".join(words[1:]) if len(words) > 1 else f"{words[0]}ـ")
+
+    # 4. Cyrillic / Leet lookalikes (for Latin)
+    cyrillic_swap = (
+        cleaned.replace("a", "а")
+        .replace("A", "А")
+        .replace("e", "е")
+        .replace("E", "Е")
+        .replace("o", "о")
+        .replace("O", "О")
+        .replace("c", "с")
+        .replace("p", "р")
+    )
+    _add(cyrillic_swap)
+
+    leet_swap = (
+        cleaned.replace("o", "0")
+        .replace("O", "0")
+        .replace("i", "1")
+        .replace("e", "3")
+        .replace("a", "4")
+        .replace("s", "5")
+    )
+    _add(leet_swap)
+
+    # 5. Common impersonation prefixes/suffixes
+    for tag in ("پشتیبانی", "ادمین", "✅", "Support", "Official"):
+        _add(f"{cleaned} {tag}")
+        if tag in {"پشتیبانی", "ادمین"}:
+            _add(f"{tag} {cleaned}")
+
+    return variants
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,20 +427,17 @@ def match_photos(
                 d_dist <= max_distance and p_dist <= max_distance + 4
             )
 
-            if best_effective_dist is None or effective_dist < best_effective_dist:
+            if (
+                best_effective_dist is None
+                or (is_hit and not matched)
+                or (is_hit == matched and effective_dist < best_effective_dist)
+            ):
                 best_effective_dist = effective_dist
                 best_phash_dist = p_dist
                 best_dhash_dist = d_dist
                 best_ref_name = ref.name
 
-            if is_hit:
-                matched = True
-                # Prefer reporting the exact hitting reference if current best wasn't a hit.
-                if effective_dist <= best_effective_dist:
-                    best_effective_dist = effective_dist
-                    best_phash_dist = p_dist
-                    best_dhash_dist = d_dist
-                    best_ref_name = ref.name
+            matched = matched or is_hit
 
     return PhotoMatchResult(
         matched=matched,
@@ -328,7 +461,9 @@ def evaluate_impersonation(
     name_res = match_name(candidate_name, target_names, name_threshold)
     photo_res = match_photos(candidate_photos, reference_photos, photo_max_distance)
 
-    if match_mode == "or":
+    if match_mode == "name":
+        is_imp = name_res.matched
+    elif match_mode == "or":
         is_imp = name_res.matched or photo_res.matched
     else:
         is_imp = name_res.matched and photo_res.matched

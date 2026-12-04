@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 from PIL import Image, ImageDraw
 from telegram import User
+from telegram.error import BadRequest
 
 from fathibot.bot import AntiImpersonationService
 from fathibot.config import BotConfig
@@ -124,3 +125,33 @@ async def test_whitelisted_target_is_never_banned(tmp_path: Path) -> None:
     real_admin = User(id=111, first_name="علی", last_name="فتحی", is_bot=False)
     await service.process_join(bot=bot, chat_id=-100555, chat_title="My Group", user=real_admin)
     bot.ban_chat_member.assert_not_awaited()
+
+
+async def test_sync_falls_back_to_group_and_keeps_photos_on_error(tmp_path: Path) -> None:
+    config = BotConfig(
+        bot_token="123:test",
+        target_user_ids={111},
+        allowed_group_ids={-100555},
+        data_dir=tmp_path / "data",
+        logs_dir=tmp_path / "logs",
+    )
+    config.ensure_directories()
+    original = config.reference_photos_dir / "auto_111_0.jpg"
+    original.write_bytes(_make_avatar((30, 80, 190)))
+    store = IncidentStore(config.db_path, config.jsonl_log_path, config.scammer_photos_dir)
+    service = AntiImpersonationService(config, store)
+    user = User(id=111, first_name="علی", last_name="فتحی", is_bot=False)
+
+    bot = MagicMock()
+    bot.get_chat = AsyncMock(side_effect=BadRequest("Chat not found"))
+    bot.get_chat_member = AsyncMock(return_value=SimpleNamespace(status="member", user=user))
+    bot.get_user_profile_photos = AsyncMock(
+        return_value=SimpleNamespace(photos=[[SimpleNamespace(file_id="photo")]])
+    )
+    bot.get_file = AsyncMock(side_effect=BadRequest("Temporary download failure"))
+    names, count = await service.sync_target_profiles(bot)
+
+    bot.get_chat_member.assert_awaited_once_with(-100555, 111)
+    assert names == ["علی فتحی"]
+    assert count == 1
+    assert original.exists()

@@ -9,12 +9,24 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 DEFAULT_ALERT_MESSAGE = (
-    "⚠️ هشدار امنیتی: یک اکانت جعلی/کلاهبردار با نام و عکس پروفایل مدیر "
-    "وارد گروه شد و بلافاصله حذف گردید.\n"
+    "⚠️ هشدار امنیتی: حسابی مشابه یکی از پروفایل‌های محافظت‌شده از گروه حذف شد.\n"
     "👤 نام: {full_name}\n"
     "🆔 آیدی عددی: {user_id}\n"
     "🚫 لطفاً به هیچ پیام خصوصی (PV) از طرف اکانت‌های مشابه اعتماد نکنید!"
 )
+MATCH_MODES = {"and", "or", "name"}
+
+
+@dataclass(frozen=True, slots=True)
+class GroupSettings:
+    enabled: bool
+    match_mode: str
+    name_similarity_threshold: float
+    photo_hash_max_distance: int
+    remove_action: str
+    delete_join_message: bool
+    announce_in_group: bool
+    group_alert_message: str
 
 
 def _parse_int_set(raw: str | None) -> set[int]:
@@ -91,6 +103,18 @@ class BotConfig:
     def all_whitelisted_ids(self) -> set[int]:
         return self.target_user_ids | self.admin_user_ids | self.whitelist_user_ids
 
+    def group_defaults(self, chat_id: int) -> GroupSettings:
+        return GroupSettings(
+            enabled=not self.allowed_group_ids or chat_id in self.allowed_group_ids,
+            match_mode=self.match_mode,
+            name_similarity_threshold=self.name_similarity_threshold,
+            photo_hash_max_distance=self.photo_hash_max_distance,
+            remove_action=self.remove_action,
+            delete_join_message=self.delete_join_message,
+            announce_in_group=self.announce_in_group,
+            group_alert_message=self.group_alert_message,
+        )
+
     def ensure_directories(self) -> None:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.reference_photos_dir.mkdir(parents=True, exist_ok=True)
@@ -117,8 +141,8 @@ class BotConfig:
         log_chat_id = int(raw_log_chat) if raw_log_chat else None
 
         match_mode = os.getenv("MATCH_MODE", "and").strip().lower()
-        if match_mode not in {"and", "or"}:
-            raise ValueError("MATCH_MODE must be 'and' or 'or'.")
+        if match_mode not in MATCH_MODES:
+            raise ValueError("MATCH_MODE must be 'and', 'or', or 'name'.")
 
         remove_action = os.getenv("REMOVE_ACTION", "ban").strip().lower()
         if remove_action not in {"ban", "kick"}:
