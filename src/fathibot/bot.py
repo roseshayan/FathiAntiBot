@@ -5,15 +5,26 @@ from __future__ import annotations
 import asyncio
 import html
 import logging
+import re
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, fields, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
-from telegram import Bot, ChatFullInfo, ChatMember, ChatMemberUpdated, Update, User
+from telegram import (
+    Bot,
+    ChatFullInfo,
+    ChatMember,
+    ChatMemberUpdated,
+    LinkPreviewOptions,
+    MessageEntity,
+    ReplyParameters,
+    Update,
+    User,
+)
 from telegram.constants import ChatMemberStatus, ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     ChatMemberHandler,
@@ -319,6 +330,8 @@ class AntiImpersonationService:
         chat_title: str,
         user: User,
         thread_id: int | None = None,
+        *,
+        message_id: int | None = None,
     ) -> None:
         """Check the sender of a new message in a monitored group."""
         settings = self._monitoring_settings(chat_id, user)
@@ -327,7 +340,14 @@ class AntiImpersonationService:
         self._prune_recent_activity()
         if (chat_id, user.id) not in self._recent_bans:
             await self._process_activity(
-                bot, chat_id, chat_title, user, settings, "message", thread_id
+                bot,
+                chat_id,
+                chat_title,
+                user,
+                settings,
+                "message",
+                thread_id=thread_id,
+                reply_to_message_id=message_id,
             )
 
     async def _process_activity(
@@ -338,7 +358,9 @@ class AntiImpersonationService:
         user: User,
         settings: GroupSettings,
         source: Literal["join", "message"],
+        *,
         thread_id: int | None = None,
+        reply_to_message_id: int | None = None,
     ) -> bool:
         target_names = self.target_names_for(chat_id)
         if not target_names and not self.reference_photos:
@@ -363,6 +385,7 @@ class AntiImpersonationService:
                 alert_template=settings.group_alert_message,
                 result=result,
                 thread_id=thread_id,
+                reply_to_message_id=reply_to_message_id,
             )
             if action_taken == "ban":
                 self._recent_bans[chat_id, user.id] = time.monotonic()
@@ -437,6 +460,63 @@ class AntiImpersonationService:
         except TelegramError as exc:
             logger.debug("Could not delete join message %s: %s", message_id, exc)
 
+    @staticmethod
+    async def _send_group_alert(
+        bot: Bot,
+        chat_id: int,
+        user: User,
+        alert_text: str,
+        thread_id: int | None,
+        reply_to_message_id: int | None,
+    ) -> None:
+        user_id = str(user.id)
+        id_match = re.search(rf"(?<!\w){user_id}(?!\w)", alert_text)
+        if id_match is None:
+            alert_text += f"\n🆔 آیدی عددی: {user_id}"
+            id_offset = len(alert_text) - len(user_id)
+        else:
+            id_offset = id_match.start()
+
+        if user.username:
+            handle = f"@{user.username}"
+            if not re.search(rf"{re.escape(handle)}(?!\w)", alert_text, re.IGNORECASE):
+                alert_text += f"\n🔗 یوزرنیم: {handle}"
+            entity = MessageEntity(
+                MessageEntity.TEXT_LINK,
+                id_offset,
+                len(user_id),
+                url=f"https://t.me/{user.username}?profile",
+            )
+        else:
+            entity = MessageEntity(MessageEntity.TEXT_MENTION, id_offset, len(user_id), user=user)
+
+        entities = MessageEntity.adjust_message_entities_to_utf_16(alert_text, [entity])
+        reply = (
+            ReplyParameters(message_id=reply_to_message_id, allow_sending_without_reply=True)
+            if reply_to_message_id is not None
+            else None
+        )
+        preview = LinkPreviewOptions(is_disabled=True)
+        try:
+            await bot.send_message(
+                chat_id=chat_id,
+                text=alert_text,
+                entities=entities,
+                link_preview_options=preview,
+                message_thread_id=thread_id,
+                reply_parameters=reply,
+            )
+        except BadRequest as exc:
+            # Telegram may reject mentions of users with restricted privacy.
+            logger.info("Retrying group alert without a profile link in chat %s: %s", chat_id, exc)
+            await bot.send_message(
+                chat_id=chat_id,
+                text=alert_text,
+                link_preview_options=preview,
+                message_thread_id=thread_id,
+                reply_parameters=reply,
+            )
+
     async def _warn_and_ban(
         self,
         bot: Bot,
@@ -446,6 +526,7 @@ class AntiImpersonationService:
         alert_template: str,
         result: DetectionResult,
         thread_id: int | None,
+        reply_to_message_id: int | None,
     ) -> str:
         """Post the warning before attempting the permanent ban."""
         distance = result.photo_result.distance
@@ -461,7 +542,9 @@ class AntiImpersonationService:
         except (AttributeError, IndexError, KeyError, ValueError):
             alert_text = DEFAULT_ALERT_MESSAGE.format(**placeholders)
         try:
-            await bot.send_message(chat_id=chat_id, text=alert_text, message_thread_id=thread_id)
+            await self._send_group_alert(
+                bot, chat_id, user, alert_text, thread_id, reply_to_message_id
+            )
         except TelegramError as exc:
             logger.error("Failed to send group alert in chat %s: %s", chat_id, exc)
 
@@ -566,6 +649,7 @@ def register_handlers(
             chat_title=msg.chat.title or str(msg.chat.id),
             user=msg.from_user,
             thread_id=msg.message_thread_id if msg.is_topic_message else None,
+            message_id=msg.message_id,
         )
 
     async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:

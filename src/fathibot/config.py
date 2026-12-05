@@ -12,6 +12,7 @@ ALERT_INTRO = "⚠️ هشدار امنیتی: حسابی با نام یا عک�
 DEFAULT_ALERT_MESSAGE = (
     f"{ALERT_INTRO}\n"
     "👤 نام: {full_name}\n"
+    "🔗 یوزرنیم: {username}\n"
     "🆔 آیدی عددی: {user_id}\n"
     "🚫 لطفاً به هیچ پیام خصوصی (PV) از طرف اکانت‌های مشابه اعتماد نکنید!"
 )
